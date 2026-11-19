@@ -141,7 +141,7 @@
 <script>
 "use strict";
 // ---------- Configuração ----------
-const VERSAO = "v1.8 · 11/11/2026";  // atualizar a cada publicação
+const VERSAO = "v1.9 · 19/11/2026";  // atualizar a cada publicação
 const TRECHO_MS = 4 * 60 * 1000;   // cada trecho tem 4 min (fica abaixo do limite de envio do Netlify)
 const BITRATE = 32000;             // 32 kbps: suficiente para voz, ~1 MB por trecho
 
@@ -154,7 +154,16 @@ const store = {
 };
 const fmtTempo = (ms) => { const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60;
   return (h ? h + ":" + String(m).padStart(2, "0") : String(m).padStart(2, "0")) + ":" + String(ss).padStart(2, "0"); };
-const fmtData = (t) => new Date(t).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
+// Data com dia da semana: "quarta-feira, 18/11/2026, 21:48"
+const fmtData = (t) => {
+  const d = new Date(t);
+  return d.toLocaleDateString("pt-BR", { weekday: "long" }) + ", " +
+         d.toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
+};
+// Formato antigo (sem dia da semana), para atualizar títulos de gravações já existentes
+const fmtDataAntiga = (t) => new Date(t).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
+// Título exibido: se ainda for o título automático antigo, mostra com o dia da semana
+const tituloDe = (r) => r.title === "Gravação de " + fmtDataAntiga(r.created) ? "Gravação de " + fmtData(r.created) : r.title;
 const show = (v) => { for (const s of ["vLogin", "vHome", "vDetail"]) $(s).classList.toggle("hidden", s !== v); window.scrollTo(0, 0); };
 
 // ---------- Banco local (IndexedDB) ----------
@@ -397,7 +406,7 @@ async function renderLista() {
   $("list").replaceChildren(...recs.map((r) => {
     const b = document.createElement("button"); b.className = "item";
     const falta = pendentes(r), erro = r.parts.some((p) => p.state === "erro");
-    const titulo = document.createElement("b"); titulo.textContent = r.title;
+    const titulo = document.createElement("b"); titulo.textContent = tituloDe(r);
     if (r.id === recId && gravando) titulo.insertAdjacentHTML("beforeend", '<em class="badge">gravando</em>');
     else if (erro) titulo.insertAdjacentHTML("beforeend", '<em class="badge err">falha</em>');
     else if (falta) titulo.insertAdjacentHTML("beforeend", '<em class="badge">transcrevendo</em>');
@@ -438,7 +447,7 @@ async function abrir(id) {
   const r = await dbGet(id); if (!r) return;
   if (!store.get("pwd", "") && !gravando) { show("vLogin"); $("pwdMsg").classList.remove("hidden"); return; }
   abertaId = id; show("vDetail");
-  $("dTitle").value = r.title;
+  $("dTitle").value = tituloDe(r);
   $("dMeta").textContent = fmtData(r.created) + " · " + fmtTempo(r.durMs || 0) + " · " + r.parts.length + (r.parts.length === 1 ? " trecho" : " trechos");
   $("dText").textContent = textoDe(r) || "(ainda sem texto)";
   $("dSum").textContent = r.summary || ""; $("dSumBox").classList.toggle("hidden", !r.summary);
@@ -475,7 +484,7 @@ $("btnContinuar").onclick = async () => {
   const r = await dbGet(abertaId); if (!r) return;
   voltar(); iniciar(r);
 };
-$("dTitle").onchange = () => alterar(abertaId, (r) => r.title = $("dTitle").value.trim() || r.title);
+$("dTitle").onchange = () => alterar(abertaId, (r) => r.title = $("dTitle").value.trim() || tituloDe(r));
 
 $("btnResumir").onclick = async () => {
   const id = abertaId, r = await dbGet(id), btn = $("btnResumir");
@@ -495,8 +504,8 @@ $("btnCopiar").onclick = async () => copiar(textoDe(await dbGet(abertaId)), $("b
 $("btnCopiarResumo").onclick = async () => copiar((await dbGet(abertaId)).summary, $("btnCopiarResumo"));
 $("btnCompart").onclick = async () => {
   const r = await dbGet(abertaId);
-  const t = r.title + "\n" + fmtData(r.created) + "\n\n" + (r.summary ? "RESUMO\n" + r.summary + "\n\nTRANSCRIÇÃO\n" : "") + textoDe(r);
-  if (navigator.share) navigator.share({ title: r.title, text: t }).catch(() => {}); else copiar(t, $("btnCompart"));
+  const t = tituloDe(r) + "\n" + fmtData(r.created) + "\n\n" + (r.summary ? "RESUMO\n" + r.summary + "\n\nTRANSCRIÇÃO\n" : "") + textoDe(r);
+  if (navigator.share) navigator.share({ title: tituloDe(r), text: t }).catch(() => {}); else copiar(t, $("btnCompart"));
 };
 $("btnRetentar").onclick = async () => {
   const r = await dbGet(abertaId);
