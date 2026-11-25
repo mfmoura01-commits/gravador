@@ -59,6 +59,16 @@
   .vtopo { font-size: 13px; font-weight: 500; color: var(--muted); letter-spacing: 0; }
   .trecho { font-size: 14px; padding: 6px 10px; }
   .trecho.atual { background: var(--brand); color: #fff; }
+  .campo { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+  .campo label { width: 62px; text-align: right; flex: none; }
+  .campo input, .campo select { flex: 1; min-width: 0; }
+  .chips { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 6px; -webkit-overflow-scrolling: touch; }
+  .chip { flex: none; font-size: 15px; padding: 7px 12px; border-radius: 99px; background: var(--card); border: 1px solid var(--line); }
+  .chip.on { background: var(--brand); color: #fff; border-color: var(--brand); }
+  .chip.add { color: var(--brand); font-weight: 600; }
+  .badge.pasta { background: #e6eefc; color: #23408e; }
+  .dataTitulo { font-size: 15px; color: var(--muted); margin: 2px 0 6px; }
+  #dAssunto { font-size: 20px; font-weight: 600; border: 0; border-bottom: 1px dashed var(--line); background: none; padding: 4px 0; border-radius: 0; }
   .versao { text-align: center; color: var(--muted); font-size: 12px; margin: 20px 0 6px; }
 </style>
 </head>
@@ -87,6 +97,10 @@
       <button id="stopBtn" class="hidden">■ Parar e salvar</button>
       <button id="nextBtn" class="hidden">＋ Nova gravação</button>
     </div>
+    <div class="campo"><label class="muted" for="assunto">Assunto</label>
+      <input id="assunto" maxlength="80" placeholder="Opcional — ex.: Reunião em casa" autocomplete="off" autocapitalize="sentences"></div>
+    <div class="campo"><label class="muted" for="pasta">Pasta</label>
+      <select id="pasta"></select></div>
     <div class="row" style="justify-content:center;margin-top:10px">
       <label class="muted" for="lang">Idioma</label>
       <select id="lang">
@@ -104,6 +118,8 @@
   <p class="muted">Avise os participantes antes de gravar. Mantenha o app aberto e o iPhone na tomada em reuniões longas: se a tela bloquear ou outro app for aberto, o iPhone interrompe a gravação.</p>
 
   <h2>Gravações</h2>
+  <div id="chips" class="chips"></div>
+  <div id="pastaAcoes" class="row hidden" style="margin:0 0 6px"><button id="btnRenPasta">Renomear pasta</button><button id="btnApgPasta" class="danger">Apagar pasta</button></div>
   <div id="list"></div>
   <p id="empty" class="muted">Nenhuma gravação ainda.</p>
   <p class="versao" data-versao></p>
@@ -113,7 +129,9 @@
 <section id="vDetail" class="hidden">
   <header><button class="back-btn" id="btnVoltar">‹ Gravador</button><button class="icon-btn danger" id="btnApagar">Apagar</button></header>
   <div class="vtopo" data-vcurta style="margin:-4px 0 4px"></div>
-  <input id="dTitle" aria-label="Título" style="font-size:20px;font-weight:600;border:0;background:none;padding:4px 0">
+  <input id="dAssunto" aria-label="Assunto" maxlength="80" placeholder="Toque para escrever um assunto" autocomplete="off" autocapitalize="sentences">
+  <div id="dDataTitulo" class="dataTitulo"></div>
+  <div class="campo" style="margin:0 0 6px"><label class="muted" for="dPasta" style="width:auto">Pasta</label><select id="dPasta"></select></div>
   <div id="dMeta" class="muted"></div>
   <div id="dStatus" class="msg hidden"></div>
 
@@ -141,7 +159,7 @@
 <script>
 "use strict";
 // ---------- Configuração ----------
-const VERSAO = "v1.9 · 19/11/2026";  // atualizar a cada publicação
+const VERSAO = "v2.0 · 26/11/2026";  // atualizar a cada publicação
 const TRECHO_MS = 4 * 60 * 1000;   // cada trecho tem 4 min (fica abaixo do limite de envio do Netlify)
 const BITRATE = 32000;             // 32 kbps: suficiente para voz, ~1 MB por trecho
 
@@ -163,7 +181,37 @@ const fmtData = (t) => {
 // Formato antigo (sem dia da semana), para atualizar títulos de gravações já existentes
 const fmtDataAntiga = (t) => new Date(t).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
 // Título exibido: se ainda for o título automático antigo, mostra com o dia da semana
-const tituloDe = (r) => r.title === "Gravação de " + fmtDataAntiga(r.created) ? "Gravação de " + fmtData(r.created) : r.title;
+// Parte automática do título (nunca editada)
+const dataTitulo = (r) => "Gravação de " + fmtData(r.created);
+// Assunto: o escrito pelo usuário; gravações antigas renomeadas usam o nome antigo como assunto
+const assuntoDe = (r) => {
+  if (r.assunto != null) return r.assunto;
+  const auto = [ "Gravação de " + fmtDataAntiga(r.created), "Gravação de " + fmtData(r.created) ];
+  return r.title && !auto.includes(r.title) ? r.title : "";
+};
+// Título completo: "Reunião em casa - Gravação de quarta-feira, 25/11/2026, 15:57"
+const tituloDe = (r) => (assuntoDe(r) ? assuntoDe(r) + " - " : "") + dataTitulo(r);
+
+// ---------- Pastas (um nível) ----------
+let filtroPasta = "*";   // "*" = todas, "" = sem pasta, ou o id da pasta
+const pastas = () => { try { return JSON.parse(store.get("pastas", "[]")) || []; } catch { return []; } };
+const salvarPastas = (l) => store.set("pastas", JSON.stringify(l));
+const nomePasta = (id) => (pastas().find((p) => p.id === id) || {}).nome || "";
+function opcoesPasta(sel, valor) {
+  sel.replaceChildren();
+  const add = (v, t) => { const o = document.createElement("option"); o.value = v; o.textContent = t; sel.append(o); };
+  add("", "Sem pasta");
+  pastas().forEach((p) => add(p.id, p.nome));
+  add("__nova", "＋ Nova pasta…");
+  sel.value = pastas().some((p) => p.id === valor) ? valor : "";
+}
+function novaPasta() {
+  const nome = (prompt("Nome da nova pasta:") || "").trim();
+  if (!nome) return null;
+  const l = pastas(); const ex = l.find((p) => p.nome.toLowerCase() === nome.toLowerCase());
+  if (ex) return ex.id;
+  const id = "p" + Date.now(); l.push({ id, nome }); salvarPastas(l); return id;
+}
 const show = (v) => { for (const s of ["vLogin", "vHome", "vDetail"]) $(s).classList.toggle("hidden", s !== v); window.scrollTo(0, 0); };
 
 // ---------- Banco local (IndexedDB) ----------
@@ -264,10 +312,12 @@ async function iniciar(existente) {
   if (existente) {
     recId = existente.id; partIdx = existente.parts.length; baseMs = existente.durMs || 0;
     $("lang").value = existente.lang || "pt";
+    $("assunto").value = assuntoDe(existente); opcoesPasta($("pasta"), existente.pasta || "");
   } else {
     const agora = Date.now();
     recId = "r" + agora; partIdx = 0; baseMs = 0;
-    await dbPut({ id: recId, created: agora, title: "Gravação de " + fmtData(agora), lang: $("lang").value, durMs: 0, parts: [], summary: "" });
+    await dbPut({ id: recId, created: agora, title: "Gravação de " + fmtData(agora), assunto: $("assunto").value.trim(),
+                  pasta: $("pasta").value === "__nova" ? "" : $("pasta").value, lang: $("lang").value, durMs: 0, parts: [], summary: "" });
   }
   sessaoMs = 0; gravando = true;
   ligarMedidor(stream);
@@ -338,6 +388,7 @@ function atualizarBotoes() {
   $("stopBtn").classList.toggle("hidden", estado === "parado");
   $("nextBtn").classList.toggle("hidden", estado === "parado");
   $("lang").disabled = estado !== "parado";
+  $("assunto").disabled = estado !== "parado"; $("pasta").disabled = estado !== "parado";
   $("recInfo").textContent = estado === "gravando" ? "Gravando… (＋ Nova gravação salva esta e começa outra)" : estado === "pausado" ? "Pausado. Toque em Retomar para continuar." : $("recInfo").textContent;
 }
 
@@ -378,6 +429,7 @@ function finalizarUI() {
   $("recInfo").textContent = "Gravação salva (" + fmtTempo(tempoAtual()) + "). Veja o texto na lista abaixo ou toque em Nova gravação.";
   atualizarBotoes();
   if (novaDepois) { novaDepois = false; $("timer").textContent = "00:00"; iniciar(); }
+  else { $("assunto").value = ""; opcoesPasta($("pasta"), store.get("pasta", "")); }
   // Fica nesta tela (não pula para o texto); a gravação aparece no topo da lista.
   const id = recId; (filas[id] || Promise.resolve()).then(() => renderLista());
 }
@@ -401,12 +453,26 @@ function aviso(t) { $("recWarn").textContent = t; $("recWarn").classList.toggle(
 let abertaId = null;
 
 async function renderLista() {
-  const recs = (await dbAll()).sort((a, b) => b.created - a.created);
+  const todas = (await dbAll()).sort((a, b) => b.created - a.created);
+  const validas = new Set(pastas().map((p) => p.id));
+  const pastaDe = (r) => (validas.has(r.pasta) ? r.pasta : "");
+  if (filtroPasta !== "*" && filtroPasta !== "" && !validas.has(filtroPasta)) filtroPasta = "*";
+  const recs = filtroPasta === "*" ? todas : todas.filter((r) => pastaDe(r) === filtroPasta);
+  // fileira de pastas: Todas · Sem pasta · pastas · + Nova pasta
+  const chip = (txt, val, n) => { const c = document.createElement("button"); c.className = "chip" + (filtroPasta === val ? " on" : "");
+    c.textContent = txt + (n != null ? " (" + n + ")" : ""); c.onclick = () => { filtroPasta = val; renderLista(); }; return c; };
+  const add = document.createElement("button"); add.className = "chip add"; add.textContent = "＋ Nova pasta";
+  add.onclick = () => { const id = novaPasta(); if (id) { filtroPasta = id; opcoesPasta($("pasta"), $("pasta").value); renderLista(); } };
+  $("chips").replaceChildren(chip("Todas", "*", todas.length), chip("Sem pasta", "", todas.filter((r) => !pastaDe(r)).length),
+    ...pastas().map((p) => chip(p.nome, p.id, todas.filter((r) => pastaDe(r) === p.id).length)), add);
+  $("pastaAcoes").classList.toggle("hidden", filtroPasta === "*" || filtroPasta === "");
+  $("empty").textContent = filtroPasta === "*" ? "Nenhuma gravação ainda." : "Nenhuma gravação nesta pasta.";
   $("empty").classList.toggle("hidden", recs.length > 0);
   $("list").replaceChildren(...recs.map((r) => {
     const b = document.createElement("button"); b.className = "item";
     const falta = pendentes(r), erro = r.parts.some((p) => p.state === "erro");
     const titulo = document.createElement("b"); titulo.textContent = tituloDe(r);
+    if (filtroPasta === "*" && pastaDe(r)) { const e = document.createElement("em"); e.className = "badge pasta"; e.textContent = nomePasta(pastaDe(r)); titulo.append(" ", e); }
     if (r.id === recId && gravando) titulo.insertAdjacentHTML("beforeend", '<em class="badge">gravando</em>');
     else if (erro) titulo.insertAdjacentHTML("beforeend", '<em class="badge err">falha</em>');
     else if (falta) titulo.insertAdjacentHTML("beforeend", '<em class="badge">transcrevendo</em>');
@@ -447,7 +513,9 @@ async function abrir(id) {
   const r = await dbGet(id); if (!r) return;
   if (!store.get("pwd", "") && !gravando) { show("vLogin"); $("pwdMsg").classList.remove("hidden"); return; }
   abertaId = id; show("vDetail");
-  $("dTitle").value = tituloDe(r);
+  if (document.activeElement !== $("dAssunto")) $("dAssunto").value = assuntoDe(r);
+  $("dDataTitulo").textContent = dataTitulo(r);
+  opcoesPasta($("dPasta"), r.pasta || "");
   $("dMeta").textContent = fmtData(r.created) + " · " + fmtTempo(r.durMs || 0) + " · " + r.parts.length + (r.parts.length === 1 ? " trecho" : " trechos");
   $("dText").textContent = textoDe(r) || "(ainda sem texto)";
   $("dSum").textContent = r.summary || ""; $("dSumBox").classList.toggle("hidden", !r.summary);
@@ -484,7 +552,31 @@ $("btnContinuar").onclick = async () => {
   const r = await dbGet(abertaId); if (!r) return;
   voltar(); iniciar(r);
 };
-$("dTitle").onchange = () => alterar(abertaId, (r) => r.title = $("dTitle").value.trim() || tituloDe(r));
+$("dAssunto").onchange = () => { const v = $("dAssunto").value.trim(); alterar(abertaId, (r) => r.assunto = v); };
+$("dAssunto").onkeydown = (e) => { if (e.key === "Enter") $("dAssunto").blur(); };
+$("dPasta").onchange = async () => {
+  let v = $("dPasta").value;
+  if (v === "__nova") { v = novaPasta() || ""; }
+  const r = await dbGet(abertaId); opcoesPasta($("dPasta"), v); opcoesPasta($("pasta"), $("pasta").value);
+  await alterar(abertaId, (x) => x.pasta = v); if (r) renderLista();
+};
+$("pasta").onchange = () => {
+  if ($("pasta").value === "__nova") { const id = novaPasta(); opcoesPasta($("pasta"), id || store.get("pasta", "")); }
+  store.set("pasta", $("pasta").value);
+};
+$("btnRenPasta").onclick = () => {
+  const l = pastas(), p = l.find((x) => x.id === filtroPasta); if (!p) return;
+  const nome = (prompt("Novo nome da pasta:", p.nome) || "").trim(); if (!nome) return;
+  p.nome = nome; salvarPastas(l); opcoesPasta($("pasta"), $("pasta").value); renderLista();
+};
+$("btnApgPasta").onclick = async () => {
+  const p = pastas().find((x) => x.id === filtroPasta); if (!p) return;
+  if (!confirm("Apagar a pasta \"" + p.nome + "\"? As gravações dela NÃO serão apagadas: vão para Sem pasta.")) return;
+  for (const r of await dbAll()) if (r.pasta === p.id) await alterar(r.id, (x) => x.pasta = "");
+  salvarPastas(pastas().filter((x) => x.id !== p.id));
+  if (store.get("pasta", "") === p.id) store.set("pasta", "");
+  filtroPasta = "*"; opcoesPasta($("pasta"), store.get("pasta", "")); renderLista();
+};
 
 $("btnResumir").onclick = async () => {
   const id = abertaId, r = await dbGet(id), btn = $("btnResumir");
@@ -504,7 +596,7 @@ $("btnCopiar").onclick = async () => copiar(textoDe(await dbGet(abertaId)), $("b
 $("btnCopiarResumo").onclick = async () => copiar((await dbGet(abertaId)).summary, $("btnCopiarResumo"));
 $("btnCompart").onclick = async () => {
   const r = await dbGet(abertaId);
-  const t = tituloDe(r) + "\n" + fmtData(r.created) + "\n\n" + (r.summary ? "RESUMO\n" + r.summary + "\n\nTRANSCRIÇÃO\n" : "") + textoDe(r);
+  const t = tituloDe(r) + (nomePasta(r.pasta) ? "\nPasta: " + nomePasta(r.pasta) : "") + "\n\n" + (r.summary ? "RESUMO\n" + r.summary + "\n\nTRANSCRIÇÃO\n" : "") + textoDe(r);
   if (navigator.share) navigator.share({ title: tituloDe(r), text: t }).catch(() => {}); else copiar(t, $("btnCompart"));
 };
 $("btnRetentar").onclick = async () => {
@@ -523,7 +615,7 @@ $("btnSair").onclick = () => { if (gravando) return; store.del("pwd"); show("vLo
 $("lang").onchange = () => store.set("lang", $("lang").value);
 
 async function entrar() {
-  show("vHome"); $("lang").value = store.get("lang", "pt"); await renderLista();
+  show("vHome"); $("lang").value = store.get("lang", "pt"); opcoesPasta($("pasta"), store.get("pasta", "")); await renderLista();
   // Retoma trechos que ficaram sem transcrição (ex.: sem internet na hora)
   for (const r of await dbAll()) for (const p of r.parts) if (p.state !== "ok" && p.state !== "erro") transcrever(r.id, p.i);
 }
