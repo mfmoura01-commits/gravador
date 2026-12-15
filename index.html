@@ -24,6 +24,8 @@
   body { margin: 0; background: var(--bg); color: var(--ink);
     font: 17px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     padding: env(safe-area-inset-top) 16px calc(24px + env(safe-area-inset-bottom)); }
+  body > section { max-width: 680px; margin: 0 auto; }
+  .diag { white-space: pre-wrap; font: 12px/1.4 ui-monospace, Menlo, monospace; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px; max-height: 50vh; overflow: auto; user-select: text; -webkit-user-select: text; }
   header { display: flex; align-items: center; justify-content: space-between; padding: 14px 0 8px; }
   h1 { font-size: 26px; margin: 0; letter-spacing: -0.02em; }
   button { font: inherit; border: 0; border-radius: 12px; padding: 10px 14px; background: var(--line); color: var(--ink); cursor: pointer; }
@@ -115,14 +117,18 @@
     </div>
     <div id="recWarn" class="msg hidden"></div>
   </div>
-  <p class="muted">Avise os participantes antes de gravar. Mantenha o app aberto e o iPhone na tomada em reuniões longas: se a tela bloquear ou outro app for aberto, o iPhone interrompe a gravação.</p>
+  <p class="muted">Avise os participantes antes de gravar. Mantenha o app aberto e o aparelho na tomada em reuniões longas: se a tela bloquear ou outro app for aberto, o aparelho interrompe a gravação.</p>
 
+  <div id="avisoNav" class="msg hidden">Neste iPhone/iPad, use o <b>Safari</b> (ou o ícone na Tela de Início criado pelo Safari). No Chrome e em outros navegadores do iOS a gravação é menos estável.</div>
   <h2>Gravações</h2>
   <div id="chips" class="chips"></div>
   <div id="pastaAcoes" class="row hidden" style="margin:0 0 6px"><button id="btnRenPasta">Renomear pasta</button><button id="btnApgPasta" class="danger">Apagar pasta</button></div>
   <div id="list"></div>
   <p id="empty" class="muted">Nenhuma gravação ainda.</p>
   <p class="versao" data-versao></p>
+  <p class="versao"><button class="icon-btn" id="btnDiag">Diagnóstico</button></p>
+  <div id="diagBox" class="hidden"><div id="diagTxt" class="diag"></div>
+    <div class="row" style="margin:8px 0"><button id="btnDiagCopiar">Copiar diagnóstico</button><button id="btnDiagLimpar">Limpar</button></div></div>
 </section>
 
 <!-- Tela de detalhe -->
@@ -159,7 +165,7 @@
 <script>
 "use strict";
 // ---------- Configuração ----------
-const VERSAO = "v2.0 · 26/11/2026";  // atualizar a cada publicação
+const VERSAO = "v2.1 · 15/12/2026";  // atualizar a cada publicação
 const TRECHO_MS = 4 * 60 * 1000;   // cada trecho tem 4 min (fica abaixo do limite de envio do Netlify)
 const BITRATE = 32000;             // 32 kbps: suficiente para voz, ~1 MB por trecho
 
@@ -304,11 +310,24 @@ function tipoSuportado() {
 }
 
 // Começa uma gravação nova ou, com "existente", continua uma gravação já salva (acrescenta trechos).
+// Abre o microfone e vigia a faixa de áudio: se o aparelho cortar o microfone, a gravação é retomada.
+async function abrirMicrofone() {
+  const st = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  st.getAudioTracks().forEach((t) => {
+    t.onended = () => { diag("microfone encerrado pelo aparelho"); if (estado === "gravando" && stream === st) recuperar("o aparelho encerrou o microfone"); };
+    t.onmute = () => diag("microfone mudo (interrupção do sistema)");
+    t.onunmute = () => diag("microfone voltou");
+  });
+  return st;
+}
+const microfoneVivo = () => !!stream && stream.getAudioTracks().some((t) => t.readyState === "live");
+
 async function iniciar(existente) {
   prepararMedidor();
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-  } catch (e) { aviso("Sem acesso ao microfone. Libere em Ajustes > Safari > Microfone."); return; }
+  try { stream = await abrirMicrofone(); }
+  catch (e) { diag("sem acesso ao microfone: " + (e.name || e)); aviso("Sem acesso ao microfone. Libere em Ajustes > Safari > Microfone (ou nos ajustes do navegador)."); return; }
+  diag("gravação iniciada · " + (tipoSuportado() || "formato padrão") + (actx ? " · medidor ligado" : " · medidor desligado"));
+  inicioSessao = Date.now(); recuperacoes = [];
   if (existente) {
     recId = existente.id; partIdx = existente.parts.length; baseMs = existente.durMs || 0;
     $("lang").value = existente.lang || "pt";
@@ -321,6 +340,7 @@ async function iniciar(existente) {
   }
   sessaoMs = 0; gravando = true;
   ligarMedidor(stream);
+  clearInterval(vigia); vigia = setInterval(vigiar, 1500);
   relogio = setInterval(() => $("timer").textContent = fmtTempo(tempoAtual()), 500);
   manterTelaAcesa(); aviso("");
   retomar();
@@ -331,27 +351,46 @@ function pausar() {
   if (estado !== "gravando") return;
   sessaoMs += Date.now() - segInicio; estado = "pausado";
   clearInterval(rotacao);
-  if (recorder && recorder.state === "recording") recorder.stop();
+  pararGravador();
   atualizarBotoes();
 }
 
 // Retoma (ou começa) a captação: abre um trecho novo na mesma gravação.
-function retomar() {
-  estado = "gravando"; segInicio = Date.now(); actx?.resume?.();
+async function retomar() {
+  if (!microfoneVivo()) {                              // o microfone pode ter sido cortado durante a pausa
+    try { stream?.getTracks().forEach((t) => t.stop()); stream = await abrirMicrofone(); if (actx) ligarMedidor(stream); }
+    catch (e) { diag("não consegui reabrir o microfone ao retomar: " + (e.name || e)); aviso("Sem acesso ao microfone."); return; }
+  }
+  estado = "gravando"; segInicio = Date.now(); actx?.resume?.(); aviso("");
   novoTrecho();
   clearInterval(rotacao);
-  rotacao = setInterval(() => { if (recorder && recorder.state === "recording") recorder.stop(); }, TRECHO_MS);
+  rotacao = setInterval(() => { if (recorder && recorder.state === "recording") { recorder.intencional = true; recorder.stop(); } }, TRECHO_MS);
   atualizarBotoes(); renderLista();
+}
+
+// ---------- Diagnóstico: registra eventos do microfone/gravador (fica no aparelho) ----------
+function diag(msg) {
+  try {
+    const l = JSON.parse(store.get("diag", "[]"));
+    l.push(new Date().toLocaleString("pt-BR") + " · " + msg);
+    store.set("diag", JSON.stringify(l.slice(-80)));
+  } catch {}
+}
+function textoDiag() {
+  let l = []; try { l = JSON.parse(store.get("diag", "[]")); } catch {}
+  return "Gravador " + VERSAO + "\n" + navigator.userAgent + "\nModo: " + (navigator.standalone || matchMedia("(display-mode: standalone)").matches ? "ícone (app)" : "navegador") +
+    "\nMedidor de volume: " + (store.get("medidor", "on") === "off" ? "desligado (modo seguro)" : "ligado") + "\n\n" + (l.join("\n") || "(sem eventos)");
 }
 
 // ---------- Medidor de volume: o anel do botão acompanha a intensidade do som ----------
 let actx, fonte, analisador, rafId, nivel = 0;
 function prepararMedidor() {
+  if (store.get("medidor", "on") === "off") { actx = null; return; }   // modo seguro: sem medidor
   // Criado no toque do botão (o iPhone só libera áudio a partir de um toque)
   try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume?.(); } catch { actx = null; }
 }
 function ligarMedidor(st) {
-  if (!actx) return;
+  if (!actx || store.get("medidor", "on") === "off") return;
   try {
     fonte?.disconnect();
     fonte = actx.createMediaStreamSource(st);
@@ -395,13 +434,20 @@ function atualizarBotoes() {
 // Cada trecho é um arquivo completo: para-se o gravador e começa-se outro, sem soltar o microfone.
 function novoTrecho() {
   const mime = tipoSuportado();
-  const r = new MediaRecorder(stream, { ...(mime && { mimeType: mime }), audioBitsPerSecond: BITRATE });
+  let r;
+  try {
+    r = new MediaRecorder(stream, { ...(mime && { mimeType: mime }), audioBitsPerSecond: BITRATE });
+  } catch (e) { diag("falha ao criar o gravador: " + (e.name || e)); recuperar("o gravador não pôde ser criado"); return; }
   const pedacos = [], i = partIdx++, id = recId, t0 = Date.now();
+  r.intencional = false;                              // true quando o próprio app manda parar (rodízio, pausa, parar)
   r.ondataavailable = (e) => { if (e.data.size) pedacos.push(e.data); };
   r.onstop = async () => {
     const blob = new Blob(pedacos, { type: (r.mimeType || mime || "audio/mp4").split(";")[0] });
     const ms = Date.now() - t0;
-    if (estado === "gravando") novoTrecho();          // rodízio de 4 min: emenda o próximo trecho imediatamente
+    if (!r.intencional && estado === "gravando") {   // parou sozinho: o aparelho interrompeu
+      diag("gravador parou sozinho após " + Math.round(ms / 1000) + " s (" + blob.size + " bytes)");
+      recuperar("o gravador parou sozinho");
+    } else if (estado === "gravando" && recorder === r) novoTrecho();   // rodízio de 4 min: emenda o próximo trecho
     if (blob.size > 2000) {
       // Guarda como ArrayBuffer: o Safari às vezes torna ilegíveis os Blobs salvos no IndexedDB.
       const data = await blob.arrayBuffer();
@@ -410,15 +456,62 @@ function novoTrecho() {
     }
     if (estado === "parado" && i === partIdx - 1) finalizarUI();
   };
-  r.onerror = () => aviso("O gravador do iPhone parou com erro. A parte já gravada foi preservada.");
-  r.start(); // sem fatiar: no Safari o arquivo sai inteiro e válido ao parar
+  r.onerror = (e) => diag("erro do gravador: " + (e.error?.name || e.error || "desconhecido"));
+  try { r.start(); }                                   // sem fatiar: no Safari o arquivo sai inteiro e válido ao parar
+  catch (e) { diag("falha ao iniciar o gravador: " + (e.name || e)); partIdx--; recuperar("o gravador não iniciou"); return; }
   recorder = r;
+}
+// Para o gravador atual de propósito (rodízio, pausa ou parar)
+function pararGravador() { if (recorder && recorder.state !== "inactive") { recorder.intencional = true; recorder.stop(); return true; } return false; }
+
+// ---------- Vigia e recuperação automática ----------
+let vigia, inicioSessao = 0, recuperacoes = [], recuperando = false;
+function vigiar() {
+  if (estado !== "gravando" || recuperando) return;
+  if (!microfoneVivo()) recuperar("o microfone foi cortado");
+  else if (!recorder || recorder.state === "inactive") recuperar("o gravador estava parado");
+}
+async function recuperar(motivo) {
+  if (recuperando || estado !== "gravando") return;
+  recuperando = true;
+  const agora = Date.now();
+  sessaoMs += Math.max(0, agora - segInicio);         // o relógio só conta o que foi de fato gravado
+  recuperacoes = recuperacoes.filter((t) => agora - t < 60000); recuperacoes.push(agora);
+  diag("recuperando: " + motivo + " (tentativa " + recuperacoes.length + " no último minuto)");
+  // Se a interrupção acontece logo no começo com o medidor ligado, desliga o medidor (modo seguro)
+  if (actx && agora - inicioSessao < 15000 && store.get("medidor", "on") !== "off") {
+    store.set("medidor", "off"); desligarMedidor(); actx = null; diag("medidor de volume desligado (modo seguro)");
+  }
+  try { if (recorder && recorder.state !== "inactive") { recorder.intencional = true; recorder.stop(); } } catch {}
+  recorder = null;                                    // impede que o trecho antigo emende outro no microfone cortado
+  if (recuperacoes.length > 3) {                      // não insiste para sempre: pausa e avisa
+    estado = "pausado"; clearInterval(rotacao); atualizarBotoes(); recuperando = false;
+    aviso("O aparelho está cortando o microfone repetidamente. A gravação foi PAUSADA e o que foi gravado está salvo. Toque em Retomar para tentar de novo. Se continuar, use o Safari e mantenha o app aberto na tela.");
+    return;
+  }
+  try {
+    stream?.getTracks().forEach((t) => t.stop());
+    stream = await abrirMicrofone();
+    if (actx) ligarMedidor(stream);
+    if (estado !== "gravando") { recuperando = false; return; }
+    segInicio = Date.now(); novoTrecho();
+    clearInterval(rotacao);
+    rotacao = setInterval(() => { if (recorder && recorder.state === "recording") { recorder.intencional = true; recorder.stop(); } }, TRECHO_MS);
+    diag("microfone retomado");
+    aviso("O aparelho interrompeu o microfone às " + fmtTempo(tempoAtual()) + ". A gravação foi retomada automaticamente; nada do que foi gravado se perdeu.");
+  } catch (e) {
+    diag("não consegui reabrir o microfone: " + (e.name || e));
+    estado = "pausado"; clearInterval(rotacao); atualizarBotoes();
+    aviso("O microfone foi interrompido e não pôde ser reaberto sozinho. O que foi gravado está salvo. Toque em Retomar.");
+  }
+  recuperando = false;
 }
 
 function parar() {
   if (estado === "gravando") sessaoMs += Date.now() - segInicio;
-  estado = "parado"; clearInterval(rotacao); clearInterval(relogio);
-  if (recorder && recorder.state !== "inactive") recorder.stop(); else finalizarUI();
+  estado = "parado"; clearInterval(rotacao); clearInterval(relogio); clearInterval(vigia);
+  diag("gravação encerrada (" + fmtTempo(tempoAtual()) + ")");
+  if (!pararGravador()) finalizarUI();
 }
 
 function finalizarUI() {
@@ -441,10 +534,8 @@ document.addEventListener("visibilitychange", () => {
   if (!gravando) return;
   if (document.visibilityState === "visible") {
     manterTelaAcesa();
-    if (!stream || stream.getAudioTracks().every((t) => t.readyState === "ended")) {
-      aviso("A gravação foi interrompida porque o app saiu da tela. O que foi gravado até aqui está salvo. Toque em Parar e salvar e depois, na gravação, em Continuar gravando.");
-    }
-  }
+    if (estado === "gravando" && !microfoneVivo()) recuperar("o app saiu da tela");
+  } else diag("app saiu da tela durante a gravação");
 });
 
 function aviso(t) { $("recWarn").textContent = t; $("recWarn").classList.toggle("hidden", !t); }
@@ -543,6 +634,10 @@ function atualizarTelas(id) {
 // ---------- Ações ----------
 $("recBtn").onclick = () => estado === "gravando" ? pausar() : estado === "pausado" ? retomar() : iniciar();
 $("stopBtn").onclick = () => parar();
+$("btnDiag").onclick = () => { $("diagTxt").textContent = textoDiag(); $("diagBox").classList.toggle("hidden"); };
+$("btnDiagCopiar").onclick = () => copiar(textoDiag(), $("btnDiagCopiar"));
+$("btnDiagLimpar").onclick = () => { store.del("diag"); store.del("medidor"); $("diagTxt").textContent = textoDiag(); };
+if (/CriOS|FxiOS|EdgiOS|OPiOS/.test(navigator.userAgent)) $("avisoNav").classList.remove("hidden");
 $("nextBtn").onclick = () => { novaDepois = true; parar(); };
 const voltar = () => { $("dAudio").pause(); playerId = null; abertaId = null; show("vHome"); renderLista();
   if (estado === "parado") { $("timer").textContent = "00:00"; atualizarBotoes(); } };
