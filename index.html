@@ -165,8 +165,8 @@
 <script>
 "use strict";
 // ---------- Configuração ----------
-const VERSAO = "v2.1 · 15/12/2026";  // atualizar a cada publicação
-const TRECHO_MS = 4 * 60 * 1000;   // cada trecho tem 4 min (fica abaixo do limite de envio do Netlify)
+const VERSAO = "v2.3 · 17/12/2026";  // atualizar a cada publicação
+const TRECHO_MS = 2 * 60 * 1000;   // trechos de 2 min: se o aparelho cortar o microfone, perde-se no máximo o trecho em andamento
 const BITRATE = 32000;             // 32 kbps: suficiente para voz, ~1 MB por trecho
 
 // ---------- Utilidades ----------
@@ -190,10 +190,12 @@ const fmtDataAntiga = (t) => new Date(t).toLocaleString("pt-BR", { dateStyle: "s
 // Parte automática do título (nunca editada)
 const dataTitulo = (r) => "Gravação de " + fmtData(r.created);
 // Assunto: o escrito pelo usuário; gravações antigas renomeadas usam o nome antigo como assunto
+// Reconhece um título automático em qualquer fuso ou formato: "Gravação de [dia,] dd/mm/aaaa, hh:mm"
+const RE_AUTO = /^Grava[çc][ãa]o de ([^,]+, )?\d{2}\/\d{2}\/\d{4},? \d{2}:\d{2}$/;
 const assuntoDe = (r) => {
-  if (r.assunto != null) return r.assunto;
-  const auto = [ "Gravação de " + fmtDataAntiga(r.created), "Gravação de " + fmtData(r.created) ];
-  return r.title && !auto.includes(r.title) ? r.title : "";
+  let a = r.assunto != null ? r.assunto : (r.title || "");
+  a = a.replace(/ - Grava[çc][ãa]o de .*$/, "").trim();   // limpa títulos duplicados criados pela v2.0
+  return RE_AUTO.test(a) ? "" : a;
 };
 // Título completo: "Reunião em casa - Gravação de quarta-feira, 25/11/2026, 15:57"
 const tituloDe = (r) => (assuntoDe(r) ? assuntoDe(r) + " - " : "") + dataTitulo(r);
@@ -272,7 +274,7 @@ async function api(path, body, headers = {}) {
 
 // Transcreve um trecho e guarda o texto. Tenta de novo até 3 vezes.
 async function transcrever(id, i) {
-  const rec = await dbGet(id); const p = rec?.parts[i]; if (!p || p.state === "ok") return;
+  const rec = await dbGet(id); const p = rec?.parts[i]; if (!p || concluido(p)) return;
   await alterar(id, (r) => r.parts[i].state = "enviando");
   atualizarTelas(id);
   let ultimoErro;
@@ -284,17 +286,24 @@ async function transcrever(id, i) {
     } catch (e) {
       // Senha errada: não adianta repetir. O trecho fica na fila e é enviado depois do novo login.
       if (e.auth) { await alterar(id, (r) => r.parts[i].state = "fila"); return; }
-      ultimoErro = e; await new Promise((s) => setTimeout(s, 1500 * tentativa));
+      ultimoErro = e;
+      if (/Groq respondeu 400|Trecho de áudio vazio/.test(e.message)) break;   // áudio recusado: repetir não adianta
+      await new Promise((s) => setTimeout(s, 1500 * tentativa));
     }
   }
-  await alterar(id, (r) => { r.parts[i].state = "erro"; r.parts[i].err = ultimoErro.message; });
+  // O Groq recusou o próprio áudio (400): trecho curto demais ou sem som. Não é falha da gravação.
+  const recusado = /Groq respondeu 400/.test(ultimoErro.message) || /Trecho de áudio vazio/.test(ultimoErro.message);
+  if (recusado) diag("trecho " + (i + 1) + " descartado (" + Math.round((p.ms || 0) / 1000) + " s): " + ultimoErro.message.slice(0, 120));
+  else diag("trecho " + (i + 1) + " falhou: " + ultimoErro.message.slice(0, 160));
+  await alterar(id, (r) => { r.parts[i].state = recusado ? "descartado" : "erro"; r.parts[i].err = ultimoErro.message; });
   atualizarTelas(id);
 }
 
 // Áudio de um trecho como bytes (aceita também o formato antigo, com Blob)
 const audioDe = (p) => p.data || p.blob;
 const textoDe = (rec) => rec.parts.filter((p) => p.text).map((p) => p.text).join("\n\n");
-const pendentes = (rec) => rec.parts.filter((p) => p.state !== "ok").length;
+const concluido = (p) => p.state === "ok" || p.state === "descartado";
+const pendentes = (rec) => rec.parts.filter((p) => p && !concluido(p)).length;
 
 // ---------- Gravação ----------
 // estado: "parado" | "gravando" | "pausado". "gravando" (variável) = há uma sessão aberta (gravando ou pausada).
@@ -448,7 +457,8 @@ function novoTrecho() {
       diag("gravador parou sozinho após " + Math.round(ms / 1000) + " s (" + blob.size + " bytes)");
       recuperar("o gravador parou sozinho");
     } else if (estado === "gravando" && recorder === r) novoTrecho();   // rodízio de 4 min: emenda o próximo trecho
-    if (blob.size > 2000) {
+    const unico = i === 0 && estado === "parado";
+    if (blob.size > 2000 && (ms >= 1500 || unico)) {
       // Guarda como ArrayBuffer: o Safari às vezes torna ilegíveis os Blobs salvos no IndexedDB.
       const data = await blob.arrayBuffer();
       await alterar(id, (rec) => { rec.parts[i] = { i, data, mime: blob.type, text: "", state: "fila", ms }; rec.durMs = (rec.durMs || 0) + ms; });
@@ -467,11 +477,11 @@ function pararGravador() { if (recorder && recorder.state !== "inactive") { reco
 // ---------- Vigia e recuperação automática ----------
 let vigia, inicioSessao = 0, recuperacoes = [], recuperando = false;
 function vigiar() {
-  if (estado !== "gravando" || recuperando) return;
+  if (estado !== "gravando" || recuperando || saiuEm) return;   // fora da tela: espera voltar
   if (!microfoneVivo()) recuperar("o microfone foi cortado");
   else if (!recorder || recorder.state === "inactive") recuperar("o gravador estava parado");
 }
-async function recuperar(motivo) {
+async function recuperar(motivo, porSaidaDeTela) {
   if (recuperando || estado !== "gravando") return;
   recuperando = true;
   const agora = Date.now();
@@ -479,7 +489,7 @@ async function recuperar(motivo) {
   recuperacoes = recuperacoes.filter((t) => agora - t < 60000); recuperacoes.push(agora);
   diag("recuperando: " + motivo + " (tentativa " + recuperacoes.length + " no último minuto)");
   // Se a interrupção acontece logo no começo com o medidor ligado, desliga o medidor (modo seguro)
-  if (actx && agora - inicioSessao < 15000 && store.get("medidor", "on") !== "off") {
+  if (!porSaidaDeTela && actx && agora - inicioSessao < 15000 && store.get("medidor", "on") !== "off") {
     store.set("medidor", "off"); desligarMedidor(); actx = null; diag("medidor de volume desligado (modo seguro)");
   }
   try { if (recorder && recorder.state !== "inactive") { recorder.intencional = true; recorder.stop(); } } catch {}
@@ -530,12 +540,30 @@ function finalizarUI() {
 async function manterTelaAcesa() {
   try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}
 }
+// iPhone/iPad: ao sair da tela o sistema corta o microfone e descarta o trecho em andamento.
+// Por isso o app fecha e salva o trecho NA HORA em que sai da tela, e retoma ao voltar.
+const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+let saiuEm = 0;
 document.addEventListener("visibilitychange", () => {
   if (!gravando) return;
-  if (document.visibilityState === "visible") {
+  if (document.visibilityState === "hidden") {
+    diag("app saiu da tela durante a gravação");
+    if (IOS && estado === "gravando" && recorder && recorder.state === "recording") {
+      sessaoMs += Date.now() - segInicio; saiuEm = Date.now();
+      recorder.intencional = true; recorder.stop(); recorder = null;   // salva o trecho antes que o iOS o descarte
+      diag("trecho salvo ao sair da tela");
+    }
+  } else {
     manterTelaAcesa();
-    if (estado === "gravando" && !microfoneVivo()) recuperar("o app saiu da tela");
-  } else diag("app saiu da tela durante a gravação");
+    if (estado !== "gravando") return;
+    if (saiuEm) {
+      const fora = fmtTempo(Date.now() - saiuEm); saiuEm = 0;
+      segInicio = Date.now();
+      if (microfoneVivo()) { novoTrecho(); diag("gravação retomada ao voltar à tela"); }
+      else recuperar("o app voltou à tela", true);
+      aviso("O app ficou " + fora + " fora da tela; esse período não foi gravado. O que veio antes está salvo e a gravação continuou.");
+    } else if (!microfoneVivo() || !recorder) recuperar("o app saiu da tela");
+  }
 });
 
 function aviso(t) { $("recWarn").textContent = t; $("recWarn").classList.toggle("hidden", !t); }
@@ -561,7 +589,7 @@ async function renderLista() {
   $("empty").classList.toggle("hidden", recs.length > 0);
   $("list").replaceChildren(...recs.map((r) => {
     const b = document.createElement("button"); b.className = "item";
-    const falta = pendentes(r), erro = r.parts.some((p) => p.state === "erro");
+    const falta = pendentes(r), erro = r.parts.some((p) => p && p.state === "erro");
     const titulo = document.createElement("b"); titulo.textContent = tituloDe(r);
     if (filtroPasta === "*" && pastaDe(r)) { const e = document.createElement("em"); e.className = "badge pasta"; e.textContent = nomePasta(pastaDe(r)); titulo.append(" ", e); }
     if (r.id === recId && gravando) titulo.insertAdjacentHTML("beforeend", '<em class="badge">gravando</em>');
@@ -612,12 +640,14 @@ async function abrir(id) {
   $("dSum").textContent = r.summary || ""; $("dSumBox").classList.toggle("hidden", !r.summary);
   $("dSumOld").classList.toggle("hidden", !r.summary || (r.sumParts ?? r.parts.length) >= r.parts.length);
   $("btnContinuar").classList.toggle("hidden", gravando);
-  const falta = pendentes(r), erros = r.parts.filter((p) => p.state === "erro");
+  const falta = pendentes(r), erros = r.parts.filter((p) => p && p.state === "erro");
   const st = $("dStatus");
-  if (r.id === recId && gravando) { st.textContent = estado === "pausado" ? "Gravação pausada. Volte ao gravador para retomar." : "Gravando. A transcrição aparece aqui a cada 4 minutos."; st.classList.remove("hidden"); }
+  if (r.id === recId && gravando) { st.textContent = estado === "pausado" ? "Gravação pausada. Volte ao gravador para retomar." : "Gravando. A transcrição aparece aqui a cada 2 minutos."; st.classList.remove("hidden"); }
   else if (erros.length) { st.textContent = erros.length + " trecho(s) não foram transcritos: " + erros[0].err; st.classList.remove("hidden"); }
   else if (falta) { st.textContent = "Transcrevendo… faltam " + falta + " trecho(s)."; st.classList.remove("hidden"); }
   else st.classList.add("hidden");
+  const desc = r.parts.filter((p) => p && p.state === "descartado").length;
+  if (desc && !erros.length && !falta && !(r.id === recId && gravando)) { st.textContent = desc + " trecho(s) muito curto(s) ou sem som foram ignorados. O restante da gravação está completo."; st.classList.remove("hidden"); }
   $("btnRetentar").classList.toggle("hidden", !erros.length);
   $("btnResumir").disabled = !!falta || !textoDe(r);
   montarPlayer(r);
@@ -696,7 +726,7 @@ $("btnCompart").onclick = async () => {
 };
 $("btnRetentar").onclick = async () => {
   const r = await dbGet(abertaId);
-  for (const p of r.parts) if (p.state !== "ok") await transcrever(r.id, p.i);
+  for (const p of r.parts) if (p && !concluido(p)) await transcrever(r.id, p.i);
 };
 $("btnApagar").onclick = async () => {
   if (!confirm("Apagar esta gravação e o texto? Não dá para desfazer.")) return;
@@ -712,7 +742,7 @@ $("lang").onchange = () => store.set("lang", $("lang").value);
 async function entrar() {
   show("vHome"); $("lang").value = store.get("lang", "pt"); opcoesPasta($("pasta"), store.get("pasta", "")); await renderLista();
   // Retoma trechos que ficaram sem transcrição (ex.: sem internet na hora)
-  for (const r of await dbAll()) for (const p of r.parts) if (p.state !== "ok" && p.state !== "erro") transcrever(r.id, p.i);
+  for (const r of await dbAll()) for (const p of r.parts) if (p && !concluido(p) && p.state !== "erro") transcrever(r.id, p.i);
 }
 
 document.querySelectorAll("[data-versao]").forEach((e) => e.textContent = "Gravador " + VERSAO);
