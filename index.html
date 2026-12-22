@@ -165,7 +165,7 @@
 <script>
 "use strict";
 // ---------- Configuração ----------
-const VERSAO = "v2.3 · 17/12/2026";  // atualizar a cada publicação
+const VERSAO = "v2.4 · 23/12/2026";  // atualizar a cada publicação
 const TRECHO_MS = 2 * 60 * 1000;   // trechos de 2 min: se o aparelho cortar o microfone, perde-se no máximo o trecho em andamento
 const BITRATE = 32000;             // 32 kbps: suficiente para voz, ~1 MB por trecho
 
@@ -292,7 +292,7 @@ async function transcrever(id, i) {
     }
   }
   // O Groq recusou o próprio áudio (400): trecho curto demais ou sem som. Não é falha da gravação.
-  const recusado = /Groq respondeu 400/.test(ultimoErro.message) || /Trecho de áudio vazio/.test(ultimoErro.message);
+  const recusado = (/Groq respondeu 400/.test(ultimoErro.message) || /Trecho de áudio vazio/.test(ultimoErro.message)) && (p.ms || 0) < 5000;
   if (recusado) diag("trecho " + (i + 1) + " descartado (" + Math.round((p.ms || 0) / 1000) + " s): " + ultimoErro.message.slice(0, 120));
   else diag("trecho " + (i + 1) + " falhou: " + ultimoErro.message.slice(0, 160));
   await alterar(id, (r) => { r.parts[i].state = recusado ? "descartado" : "erro"; r.parts[i].err = ultimoErro.message; });
@@ -451,12 +451,14 @@ function novoTrecho() {
   r.intencional = false;                              // true quando o próprio app manda parar (rodízio, pausa, parar)
   r.ondataavailable = (e) => { if (e.data.size) pedacos.push(e.data); };
   r.onstop = async () => {
-    const blob = new Blob(pedacos, { type: (r.mimeType || mime || "audio/mp4").split(";")[0] });
     const ms = Date.now() - t0;
     if (!r.intencional && estado === "gravando") {   // parou sozinho: o aparelho interrompeu
-      diag("gravador parou sozinho após " + Math.round(ms / 1000) + " s (" + blob.size + " bytes)");
+      diag("gravador parou sozinho após " + Math.round(ms / 1000) + " s");
       recuperar("o gravador parou sozinho");
     } else if (estado === "gravando" && recorder === r) novoTrecho();   // rodízio de 4 min: emenda o próximo trecho
+    await new Promise((ok) => setTimeout(ok, 600));
+    const blob = new Blob(pedacos, { type: (r.mimeType || mime || "audio/mp4").split(";")[0] });
+    diag("trecho " + (i + 1) + " encerrado: " + Math.round(ms / 1000) + " s, " + Math.round(blob.size / 1024) + " KB, " + pedacos.length + " pedaço(s)");
     const unico = i === 0 && estado === "parado";
     if (blob.size > 2000 && (ms >= 1500 || unico)) {
       // Guarda como ArrayBuffer: o Safari às vezes torna ilegíveis os Blobs salvos no IndexedDB.
