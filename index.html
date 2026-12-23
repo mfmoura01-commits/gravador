@@ -165,7 +165,7 @@
 <script>
 "use strict";
 // ---------- Configuração ----------
-const VERSAO = "v2.4 · 23/12/2026";  // atualizar a cada publicação
+const VERSAO = "v2.5 · 23/12/2026";  // atualizar a cada publicação
 const TRECHO_MS = 2 * 60 * 1000;   // trechos de 2 min: se o aparelho cortar o microfone, perde-se no máximo o trecho em andamento
 const BITRATE = 32000;             // 32 kbps: suficiente para voz, ~1 MB por trecho
 
@@ -273,7 +273,22 @@ async function api(path, body, headers = {}) {
 }
 
 // Transcreve um trecho e guarda o texto. Tenta de novo até 3 vezes.
+// Limite de uso do Groq (erro 429): todos os envios esperam até este horário, e depois seguem sozinhos.
+let pausaGroq = 0;
+const dormir = (ms) => new Promise((s) => setTimeout(s, ms));
+function esperaDoGroq(msg) {   // "Please try again in 7m12.5s" -> milissegundos (+10 s de folga)
+  const m = /try again in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?/i.exec(msg || "");
+  const ms = m ? ((+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0)) * 1000 : 0;
+  return Math.min(Math.max(ms, 60000), 65 * 60000) + 10000;
+}
+const horaCurta = (t) => new Date(t).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+
 async function transcrever(id, i) {
+  while (Date.now() < pausaGroq) {   // limite atingido: espera a liberação sem gastar tentativas
+    await alterar(id, (r) => { if (r.parts[i]) r.parts[i].state = "aguardando"; });
+    atualizarTelas(id);
+    await dormir(pausaGroq - Date.now() + Math.random() * 3000);
+  }
   const rec = await dbGet(id); const p = rec?.parts[i]; if (!p || concluido(p)) return;
   await alterar(id, (r) => r.parts[i].state = "enviando");
   atualizarTelas(id);
@@ -287,6 +302,11 @@ async function transcrever(id, i) {
       // Senha errada: não adianta repetir. O trecho fica na fila e é enviado depois do novo login.
       if (e.auth) { await alterar(id, (r) => r.parts[i].state = "fila"); return; }
       ultimoErro = e;
+      if (/Groq respondeu 429/.test(e.message)) {   // limite de uso: não é falha; espera e tenta de novo
+        pausaGroq = Math.max(pausaGroq, Date.now() + esperaDoGroq(e.message));
+        diag("trecho " + (i + 1) + " aguardando limite do Groq até " + horaCurta(pausaGroq));
+        return transcrever(id, i);
+      }
       if (/Groq respondeu 400|Trecho de áudio vazio/.test(e.message)) break;   // áudio recusado: repetir não adianta
       await new Promise((s) => setTimeout(s, 1500 * tentativa));
     }
@@ -596,6 +616,7 @@ async function renderLista() {
     if (filtroPasta === "*" && pastaDe(r)) { const e = document.createElement("em"); e.className = "badge pasta"; e.textContent = nomePasta(pastaDe(r)); titulo.append(" ", e); }
     if (r.id === recId && gravando) titulo.insertAdjacentHTML("beforeend", '<em class="badge">gravando</em>');
     else if (erro) titulo.insertAdjacentHTML("beforeend", '<em class="badge err">falha</em>');
+    else if (falta && Date.now() < pausaGroq) titulo.insertAdjacentHTML("beforeend", '<em class="badge">aguardando</em>');
     else if (falta) titulo.insertAdjacentHTML("beforeend", '<em class="badge">transcrevendo</em>');
     const prev = document.createElement("span");
     prev.textContent = fmtTempo(r.durMs || 0) + " · " + (textoDe(r).slice(0, 140) || "—");
@@ -646,6 +667,7 @@ async function abrir(id) {
   const st = $("dStatus");
   if (r.id === recId && gravando) { st.textContent = estado === "pausado" ? "Gravação pausada. Volte ao gravador para retomar." : "Gravando. A transcrição aparece aqui a cada 2 minutos."; st.classList.remove("hidden"); }
   else if (erros.length) { st.textContent = erros.length + " trecho(s) não foram transcritos: " + erros[0].err; st.classList.remove("hidden"); }
+  else if (falta && Date.now() < pausaGroq) { st.textContent = "Limite de uso do Groq atingido. O áudio está guardado; a transcrição continua sozinha às " + horaCurta(pausaGroq) + " (mantenha o app aberto). Faltam " + falta + " trecho(s)."; st.classList.remove("hidden"); }
   else if (falta) { st.textContent = "Transcrevendo… faltam " + falta + " trecho(s)."; st.classList.remove("hidden"); }
   else st.classList.add("hidden");
   const desc = r.parts.filter((p) => p && p.state === "descartado").length;
